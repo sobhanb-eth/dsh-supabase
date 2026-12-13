@@ -50,6 +50,8 @@ The bundle patch (`cordis.patch.yml`) inserts two rows: `supabase` (this plugin)
 
 ## Security model
 
+- The sign-in flow uses a small relay listener owned by the plugin: it binds loopback only, receives the one-time OAuth return from the browser (the web server's request-trust fence rightly refuses cross-site redirects), validates the state, and closes with the plugin. It is the standard native sign-in pattern used by command-line tools.
+
 - Sign-in secrets live in the DSH credential store (`SUPABASE_ACCESS_TOKEN`, plus a private grant record for token refresh). They never appear in configuration files, chat, or model context. Token entry and sign-in are user-only, so no agent tool can set or read them.
 - Guardrails run before every Supabase tool dispatch and pause for explicit human confirmation. They add to DSH approval prompts rather than replacing them, and DSH's file sandboxes still apply to file tools.
 - Scoping the connection (`project_ref`, `read_only`, `features`) remains the strongest control. Prefer it for production projects.

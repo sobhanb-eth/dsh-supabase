@@ -24,6 +24,7 @@
  * @module dsh-supabase
  */
 import { createHash, randomBytes } from "node:crypto";
+import { createServer } from "node:http";
 import { readFile, writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 
@@ -348,6 +349,66 @@ async function refreshTokens(metadata, registration, refreshToken, fetchFn) {
 		refresh_token: refreshToken,
 		client_id: registration.clientId
 	}, fetchFn, "token refresh");
+}
+
+/** Answer the browser as a page, or as JSON when a page-forward asked. */
+function respond(negotiateJson, payload, title, body) {
+	if (negotiateJson) {
+		return Response.json(payload, {
+			status: payload.ok ? 200 : 400,
+			headers: { "access-control-allow-origin": "*" }
+		});
+	}
+	return resultPage(title, body);
+}
+
+/**
+ * Complete a browser sign-in: validate the one-time state, exchange the code,
+ * commit the tokens, reload the MCP connection, and answer the tab. Shared by
+ * the private relay listener and the web route.
+ */
+async function completeSignIn(ctx, request, fetchFn, log) {
+	const params = new URL(request.url).searchParams;
+	const wantsJson = String(request.headers?.get?.("accept") ?? "").includes("application/json");
+	try {
+		const errorParam = params.get("error");
+		if (errorParam !== null) {
+			return respond(wantsJson, { ok: false, message: `Supabase reported: ${errorParam}` },
+				"Sign-in was cancelled", `Supabase reported: ${errorParam}. You can try again or paste a personal access token in Settings.`);
+		}
+		const state = params.get("state") ?? "";
+		const pending = pendingAuth.get(state);
+		pendingAuth.delete(state);
+		if (pending === undefined) {
+			return respond(wantsJson, { ok: false, message: "The sign-in attempt expired or was already used." },
+				"Sign-in could not finish", "The sign-in attempt expired or was already used. Start again from Settings.");
+		}
+		const code = params.get("code");
+		if (code === null) {
+			return respond(wantsJson, { ok: false, message: "No authorization code arrived." },
+				"Sign-in could not finish", "No authorization code arrived. Start again from Settings.");
+		}
+		const metadata = await discoverOAuth(process.env.SUPABASE_MCP_URL || DEFAULT_MCP_URL, fetchFn);
+		const registration = await registerClient(metadata, pending.redirectUri, fetchFn);
+		const tokens = await exchangeCode(metadata, registration, pending, code, fetchFn);
+		if (typeof tokens.access_token !== "string") throw new Error("the token response carried no access token");
+		await commitGrant(ctx, {
+			refresh_token: typeof tokens.refresh_token === "string" ? tokens.refresh_token : "",
+			token_url: metadata.tokenEndpoint,
+			client_id: registration.clientId,
+			client_secret: registration.clientSecret,
+			token_auth_method: registration.method,
+			expires_at: Date.now() + (tokens.expires_in ?? 3600) * 1000
+		});
+		await commitAccessToken(ctx, tokens.access_token);
+		scheduleRefresh(ctx, tokens.expires_in, metadata, registration, fetchFn, log);
+		return respond(wantsJson, { ok: true, message: "Supabase connected." },
+			"Supabase connected", "You are signed in with your Supabase account. The organization you chose during sign-in decides which projects this session can reach. Close this tab and return to DeepSeek Harness.");
+	} catch (error) {
+		const message = `The token exchange failed: ${error instanceof Error ? error.message : String(error)}`;
+		return respond(wantsJson, { ok: false, message },
+			"Sign-in could not finish", `${message}. You can paste a personal access token in Settings instead.`);
+	}
 }
 
 /** Minimal, self-contained result page for the browser tab. */
@@ -682,6 +743,9 @@ function apply(ctx, config) {
 	};
 	const log = (message) => console.error(`[dsh-supabase] ${message}`);
 	const fetchFn = (...args) => globalThis.fetch(...args);
+	// Instance-local: every plugin activation owns its own relay, so two live
+	// generations (a hot-reinstall window) can never cross-wire their flows.
+	let oauthRelayUrl;
 	const mcpUrl = () => process.env.SUPABASE_MCP_URL || DEFAULT_MCP_URL;
 
 	// Presence-scoped service refs: they re-check the live service at call time,
@@ -931,7 +995,11 @@ function apply(ctx, config) {
 					auth: "anonymous",
 					resource: async () => {
 						try {
-							const redirectUri = `${safeOrigin(ctx)}${AUTH_CALLBACK_PATH}`;
+							// The private relay listener is the primary return path: the
+							// webserver's trust fence refuses cross-site redirects, and an
+							// OAuth return from supabase.com is always cross-site. The
+							// webserver route remains as a same-origin fallback.
+							const redirectUri = oauthRelayUrl ?? `${safeOrigin(ctx)}${AUTH_CALLBACK_PATH}`;
 							const { url } = await buildAuthorizeUrl(redirectUri, fetchFn, mcpUrl());
 							return new Response(null, { status: 302, headers: { location: url } });
 						} catch (error) {
@@ -942,40 +1010,12 @@ function apply(ctx, config) {
 				{
 					path: AUTH_CALLBACK_PATH,
 					// Login endpoint: the browser returns from supabase.com and
-					// may not carry the GUI session cookie.
+					// may not carry the GUI session cookie. The private relay
+					// listener is the primary return path (the webserver's
+					// trust fence refuses cross-site redirects); this route
+					// remains for same-origin page forwards.
 					auth: "anonymous",
-					resource: async (request) => {
-						const params = new URL(request.url).searchParams;
-						try {
-							const errorParam = params.get("error");
-							if (errorParam !== null) {
-								return resultPage("Sign-in was cancelled", `Supabase reported: ${errorParam}. You can try again or paste a personal access token in Settings.`);
-							}
-							const state = params.get("state") ?? "";
-							const pending = pendingAuth.get(state);
-							pendingAuth.delete(state);
-							if (pending === undefined) return resultPage("Sign-in could not finish", "The sign-in attempt expired or was already used. Start again from Settings.");
-							const code = params.get("code");
-							if (code === null) return resultPage("Sign-in could not finish", "No authorization code arrived. Start again from Settings.");
-							const metadata = await discoverOAuth(mcpUrl(), fetchFn);
-							const registration = await registerClient(metadata, pending.redirectUri, fetchFn);
-							const tokens = await exchangeCode(metadata, registration, pending, code, fetchFn);
-							if (typeof tokens.access_token !== "string") throw new Error("the token response carried no access token");
-							await commitGrant(ctx, {
-								refresh_token: typeof tokens.refresh_token === "string" ? tokens.refresh_token : "",
-								token_url: metadata.tokenEndpoint,
-								client_id: registration.clientId,
-								client_secret: registration.clientSecret,
-								token_auth_method: registration.method,
-								expires_at: Date.now() + (tokens.expires_in ?? 3600) * 1000
-							});
-							await commitAccessToken(ctx, tokens.access_token);
-							scheduleRefresh(ctx, tokens.expires_in, metadata, registration, fetchFn, log);
-							return resultPage("Supabase connected", "You are signed in with your Supabase account. The organization you chose during sign-in decides which projects this session can reach. Close this tab and return to DeepSeek Harness.");
-						} catch (error) {
-							return resultPage("Sign-in could not finish", `The token exchange failed: ${error instanceof Error ? error.message : String(error)}. You can paste a personal access token in Settings instead.`);
-						}
-					}
+					resource: (request) => completeSignIn(ctx, request, fetchFn, log)
 				}
 			];
 			for (const route of routes) {
@@ -1164,6 +1204,53 @@ function apply(ctx, config) {
 		flushDiagnostics();
 		}, "dsh-supabase credentials");
 		});
+
+		// --- OAuth relay: a private loopback listener for the browser return ---
+		// The webserver's request-trust fence refuses any cross-site request
+		// (Sec-Fetch-Site: cross-site), which is exactly what an OAuth redirect
+		// from supabase.com is. This tiny listener sits outside that surface,
+		// binds loopback only, accepts one GET, validates the one-time state,
+		// and hands the code to the same sign-in completion the web route uses.
+		try {
+			const server = createServer((req, res) => {
+				void (async () => {
+					try {
+						const request = new Request(new URL(req.url ?? "/", "http://127.0.0.1"), {
+							headers: { accept: String(req.headers.accept ?? "") }
+						});
+						const response = await completeSignIn(ctx, request, fetchFn, log);
+						const body = Buffer.from(await response.arrayBuffer());
+						res.writeHead(response.status, {
+							"content-type": response.headers.get("content-type") ?? "text/html; charset=utf-8"
+						});
+						res.end(body);
+					} catch {
+						res.writeHead(500, { "content-type": "text/plain; charset=utf-8" });
+						res.end("Supabase sign-in relay error.");
+					}
+				})();
+			});
+			server.on("error", (error) => {
+				record(false, "oauth-relay", error instanceof Error ? error.message : error);
+				flushDiagnostics();
+			});
+			server.listen(0, "127.0.0.1", () => {
+				const address = server.address();
+				if (address !== null && typeof address === "object") {
+					oauthRelayUrl = `http://127.0.0.1:${String(address.port)}${AUTH_CALLBACK_PATH}`;
+					record(true, "oauth-relay", oauthRelayUrl);
+					flushDiagnostics();
+				}
+			});
+			yield () => {
+				try {
+					server.close();
+				} catch { /* already closed */ }
+				oauthRelayUrl = undefined;
+			};
+		} catch (error) {
+			record(false, "oauth-relay", error instanceof Error ? error.message : error);
+		}
 
 		// Late-service refs for the guards are wired above at activation.
 		flushDiagnostics();

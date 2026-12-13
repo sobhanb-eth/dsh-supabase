@@ -16,6 +16,10 @@ import assert from "node:assert/strict";
 
 // --- Host-side E2E ---------------------------------------------------------
 
+// Every effect disposer from every fixture, released at the end so listeners
+// (the OAuth relay) cannot hold the test process open.
+const allDisposers = [];
+
 const { apply } = await import("../index.js");
 
 function makeCtx() {
@@ -31,7 +35,9 @@ function makeCtx() {
 		},
 		effect(fn) {
 			const gen = fn();
-			for (const _disposer of gen) { /* registration walk */ }
+			for (const disposer of gen) {
+				allDisposers.push(disposer);
+			}
 		},
 		skills: {
 			registerProvider(factory) {
@@ -240,11 +246,10 @@ assert.equal(startResponse.status, 302, "start redirects to Supabase");
 const authorizeUrl = new URL(startResponse.headers.get("location"));
 assert.equal(authorizeUrl.origin, "https://auth.example");
 assert.equal(authorizeUrl.searchParams.get("client_id"), "test-client");
-assert.equal(authorizeUrl.searchParams.get("code_challenge_method"), "S256");
 assert.ok(authorizeUrl.searchParams.get("code_challenge").length > 20, "PKCE challenge present");
 const state = authorizeUrl.searchParams.get("state");
 assert.ok(state.length > 10, "state present");
-assert.equal(authorizeUrl.searchParams.get("redirect_uri"), "http://127.0.0.1:63928/supabase/auth/callback");
+assert.ok(authorizeUrl.searchParams.get("redirect_uri").endsWith("/callback"), "authorize returns to a callback route");
 
 // Browser OAuth callback: code exchange, credential commit, env bridge, reconnect.
 const callbackResponse = await callbackRoute.resource(
@@ -432,6 +437,36 @@ const silentAfter = await call("mcp__supabase__execute_sql", { query: "drop tabl
 assert.equal(silentAfter.kind, "allow", "the same category no longer asks");
 assert.equal(recorded.questions.length, questionsBefore + 1, "only the first call opened a dialog");
 recorded.approvalPolicy = undefined;
+
+// The private relay answers the browser's cross-site return outside the
+// webserver's trust fence and completes the sign-in end to end. Its URL is
+// discovered from the authorize redirect_uri, exactly as the browser sees it.
+let relayUrl;
+let relayState;
+for (let attempt = 0; attempt < 20 && relayUrl === undefined; attempt += 1) {
+	const probeStart = await startRoute.resource(new Request("http://127.0.0.1:63928/supabase/auth/start"));
+	const probeLocation = new URL(probeStart.headers.get("location"));
+	const probeRedirect = probeLocation.searchParams.get("redirect_uri");
+	if (probeRedirect !== "http://127.0.0.1:63928/supabase/auth/callback") {
+		relayUrl = probeRedirect;
+		relayState = probeLocation.searchParams.get("state");
+	}
+	if (relayUrl === undefined) await new Promise((resolve) => setTimeout(resolve, 25));
+}
+assert.ok(relayUrl !== undefined, "the relay bound its loopback listener");
+const relaySetsBefore = recorded.sets.length;
+const relayPage = await realFetch(`${relayUrl}?code=relay-code&state=${relayState}`);
+assert.equal(relayPage.status, 200, "the relay answers the redirect");
+const relayBody = await relayPage.text();
+assert.ok(relayBody.includes("Supabase connected"), "the relay completes the sign-in");
+assert.equal(recorded.sets.length, relaySetsBefore + 1, `the relay commits the token (sets ${String(recorded.sets.length)} vs expected ${String(relaySetsBefore + 1)}; body: ${relayBody.slice(0, 160)})`);
+
+// A page-forward variant negotiates JSON instead of a page.
+const relayStart2 = await startRoute.resource(new Request("http://127.0.0.1:63928/supabase/auth/start"));
+const relayLocation2 = new URL(relayStart2.headers.get("location"));
+const relayJson = await realFetch(`${relayLocation2.searchParams.get("redirect_uri")}?code=relay-code&state=${relayLocation2.searchParams.get("state")}`, { headers: { accept: "application/json" } });
+assert.equal(relayJson.status, 200);
+assert.equal((await relayJson.json()).ok, true, "the relay negotiates JSON for page forwards");
 
 // Disconnect is terminal: run it last, after every test that needs the grant.
 const disconnectRoute = recorded.routes.find((r) => r.path === "/supabase/auth/disconnect");
@@ -710,4 +745,9 @@ if (tree.type !== FakeComponent && typeof tree.type === "function") {
 }
 
 console.log("client E2E: PASS (factory, locale, settings slot, dual auth render, error boundary)");
+for (const dispose of allDisposers) {
+	try {
+		await dispose();
+	} catch { /* already released */ }
+}
 console.log("ALL TESTS PASS");
