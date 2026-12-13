@@ -219,6 +219,15 @@ const startRoute = recorded.routes.find((r) => r.path === "/supabase/auth/start"
 const callbackRoute = recorded.routes.find((r) => r.path === "/supabase/auth/callback");
 const whoamiRoute = recorded.routes.find((r) => r.path === "/api/supabase/auth/whoami");
 
+// Route admission follows the upgrade guide: login endpoints anonymous,
+// status and mutating endpoints required.
+assert.equal(startRoute.auth, "anonymous", "login start is anonymous");
+assert.equal(callbackRoute.auth, "anonymous", "login callback is anonymous");
+for (const guarded of ["/supabase/auth/whoami", "/supabase/auth/disconnect", "/supabase/guard"]) {
+	const route = recorded.routes.find((r) => r.path === guarded);
+	assert.equal(route.auth, "required", `${guarded} stays behind the session`);
+}
+
 // Whoami reports the Host origin to any shell.
 const whoami = await whoamiRoute.resource(new Request("http://127.0.0.1:63928/api/supabase/auth/whoami"));
 assert.equal(whoami.status, 200, "whoami answers");

@@ -41,15 +41,15 @@
       },
       "versions": [
         {
-          "version": "1.0.12",
+          "version": "1.0.13",
           "publishTimestamp": 1794588448,
           "source": {
             "type": "git",
             "url": "https://github.com/sobhanb-eth/dsh-supabase",
-            "commit": "45c3f6a2f259cc5b65fa38240a0cb28ddc66f654"
+            "commit": "PLACEHOLDER"
           },
           "engines": {
-            "dsh": ">=0.2.2-rc.1"
+            "dsh": "^0.2.2-rc.1 || ^0.3.0-rc.1"
           }
         }
       ]

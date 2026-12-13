@@ -768,10 +768,14 @@ function apply(ctx, config) {
 							if (typeof chosen === "string" && chosen.startsWith("Yes")) {
 								if (chosen.includes("stop asking")) {
 									// Immediate in-session effect plus a persisted setting.
+									// The config write restarts this plugin, so it waits one
+									// tick until the dispatch that is asking has settled.
 									const key = toggleKeys[category];
 									if (key !== undefined) {
 										toggles[key] = false;
-										void setGuardToggles(ctx, { [key]: false }).catch(() => {});
+										setTimeout(() => {
+											void setGuardToggles(ctx, { [key]: false }).catch(() => {});
+										}, 0);
 									}
 								}
 								return next();
@@ -838,17 +842,26 @@ function apply(ctx, config) {
 			// Publish the real sign-in URL into the page boot data. Shells that
 			// do not serve the UI over http (window.location.origin is unusable
 			// there) still receive it through the index injection table.
-			yield ctx.on("webserver/index-inject", (table) => {
+			// webserver/* events follow the WebServer's isolation; this
+			// listener opts out with global so it receives them from any tree.
+			const publishOrigin = (table) => {
 				const origin = safeOrigin(ctx);
 				if (origin === undefined) return;
 				table.push({ kind: "global", name: "__DSH_SUPABASE__", value: { authStartUrl: `${origin}${AUTH_START_PATH}` } });
-			});
+			};
+			try {
+				yield ctx.on("webserver/index-inject", publishOrigin, { global: true });
+			} catch {
+				yield ctx.on("webserver/index-inject", publishOrigin);
+			}
 			// The whoami route lets any shell discover the real Host origin, and
 			// every route is mirrored under /api so page-side fetch can reach it
 			// through the shell's fetch bridge.
 			const routes = [
 				{
 					path: AUTH_WHOAMI_PATH,
+					// Status endpoint for the authenticated settings page.
+					auth: "required",
 					resource: async () => {
 						const snapshot = await connectionSnapshot(ctx, toggles);
 						return Response.json({
@@ -865,6 +878,8 @@ function apply(ctx, config) {
 				},
 				{
 					path: AUTH_DISCONNECT_PATH,
+					// Mutating, so it stays behind the GUI session.
+					auth: "required",
 					resource: async (request) => {
 						const confirm = new URL(request.url).searchParams.get("confirm");
 						if (confirm !== "1") {
@@ -876,6 +891,8 @@ function apply(ctx, config) {
 				},
 				{
 					path: GUARD_SETTINGS_PATH,
+					// Mutating, so it stays behind the GUI session.
+					auth: "required",
 					resource: async (request) => {
 						const params = new URL(request.url).searchParams;
 						if (params.get("confirm") !== "1") {
@@ -909,6 +926,9 @@ function apply(ctx, config) {
 				},
 				{
 					path: AUTH_START_PATH,
+					// Login endpoints stay anonymous so the flow works from any
+					// browser, per the route admission upgrade guide.
+					auth: "anonymous",
 					resource: async () => {
 						try {
 							const redirectUri = `${safeOrigin(ctx)}${AUTH_CALLBACK_PATH}`;
@@ -921,6 +941,9 @@ function apply(ctx, config) {
 				},
 				{
 					path: AUTH_CALLBACK_PATH,
+					// Login endpoint: the browser returns from supabase.com and
+					// may not carry the GUI session cookie.
+					auth: "anonymous",
 					resource: async (request) => {
 						const params = new URL(request.url).searchParams;
 						try {
@@ -956,8 +979,8 @@ function apply(ctx, config) {
 				}
 			];
 			for (const route of routes) {
-				yield webServer.register({ kind: "exact", path: route.path, resource: route.resource });
-				yield webServer.register({ kind: "exact", path: `${API_PREFIX}${route.path}`, resource: route.resource });
+				yield webServer.register({ kind: "exact", path: route.path, resource: route.resource, auth: route.auth });
+				yield webServer.register({ kind: "exact", path: `${API_PREFIX}${route.path}`, resource: route.resource, auth: route.auth });
 			}
 			record(true, "auth-routes");
 		} catch (error) {

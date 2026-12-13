@@ -1,6 +1,9 @@
 {
   "name": "dsh-supabase",
-  "version": "1.0.12",
+  "version": "1.0.13",
+  "engines": {
+    "dsh": "^0.2.2-rc.1 || ^0.3.0-rc.1"
+  },
   "description": "Supabase for DeepSeek Harness: Supabase MCP tools, Supabase and Postgres agent skills, destructive-SQL and cost guardrails, and a Supabase settings page.",
   "author": "dsh-supabase contributors",
   "license": "MIT",
