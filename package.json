@@ -1,6 +1,6 @@
 {
   "name": "dsh-supabase",
-  "version": "1.0.14",
+  "version": "1.0.15",
   "engines": {
     "dsh": "^0.2.2-rc.1 || ^0.3.0-rc.1"
   },

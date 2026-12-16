@@ -1212,7 +1212,11 @@ function apply(ctx, config) {
 		// binds loopback only, accepts one GET, validates the one-time state,
 		// and hands the code to the same sign-in completion the web route uses.
 		try {
-			const server = createServer((req, res) => {
+			let relayDisposed = false;
+			let relayRebinds = 0;
+			let server;
+			const bindRelay = () => {
+			server = createServer((req, res) => {
 				void (async () => {
 					try {
 						const request = new Request(new URL(req.url ?? "/", "http://127.0.0.1"), {
@@ -1234,6 +1238,18 @@ function apply(ctx, config) {
 				record(false, "oauth-relay", error instanceof Error ? error.message : error);
 				flushDiagnostics();
 			});
+			server.on("close", () => {
+				if (relayDisposed) return;
+				// A dead relay turns every sign-in into a refused connection, so
+				// record the event and rebind on a fresh port.
+				record(false, "oauth-relay-closed", "listener closed unexpectedly");
+				flushDiagnostics();
+				if (relayRebinds < 3) {
+					relayRebinds += 1;
+					oauthRelayUrl = undefined;
+					bindRelay();
+				}
+			});
 			server.listen(0, "127.0.0.1", () => {
 				const address = server.address();
 				if (address !== null && typeof address === "object") {
@@ -1242,9 +1258,12 @@ function apply(ctx, config) {
 					flushDiagnostics();
 				}
 			});
+			};
+			bindRelay();
 			yield () => {
+				relayDisposed = true;
 				try {
-					server.close();
+					server?.close();
 				} catch { /* already closed */ }
 				oauthRelayUrl = undefined;
 			};
@@ -1256,6 +1275,12 @@ function apply(ctx, config) {
 		flushDiagnostics();
 		yield () => {
 			if (refreshTimer !== undefined) clearTimeout(refreshTimer);
+			// A pending reconnect nudge must not fire into a disposed context:
+			// its config edit would restart whatever is running now.
+			if (staleTimer !== undefined) {
+				clearTimeout(staleTimer);
+				staleTimer = undefined;
+			}
 		};
 	}, "dsh-supabase lifecycle");
 }
